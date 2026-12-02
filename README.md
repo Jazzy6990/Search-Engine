@@ -1,78 +1,133 @@
-# SearchSphere 🔍
+# SearchSphere: Product Search Engine
 
-A high-performance product search engine built to demonstrate core search algorithms (Inverted Index, Prefix Tries, Custom Ranking) from scratch, without relying on a full database or third-party search engines like Elasticsearch.
+A full-stack product search app with ranked results, autocomplete, filters and recommendations. The search logic is a **Python (FastAPI) service on top of SQLite FTS5**, fronted by a small Node/Express gateway and a React UI.
 
-## 🚀 Features
+![Search results](docs/screenshots/search-results.png)
 
-- **Inverted Index**: Maps every query keyword directly to matching product IDs for `O(1)` lookups. Supports `AND` search with an `OR` fallback.
-- **Prefix Trie Autocomplete**: Provides instantaneous real-time search suggestions as you type.
-- **Custom Ranking Algorithm**: Ranks results dynamically based on phrase matches, keyword coverage, product ratings, and overall popularity.
-- **In-Memory Cache**: Reduces load times for frequent searches with a monotonic TTL cache.
-- **Smart Recommendations**: Suggests products based on category match, similar price points, and shared keywords.
-- **Premium Dark UI**: A sleek, black-and-white, highly-responsive frontend interface.
+| Autocomplete | Filters |
+|---|---|
+| ![Autocomplete](docs/screenshots/autocomplete.png) | ![Filters](docs/screenshots/filters.png) |
+
+## Features
+
+- **Full-text search** using SQLite FTS5 (which maintains an inverted index) with BM25 relevance and prefix matching ("lap" finds "laptop")
+- **AND-first matching with OR fallback**: "gaming laptop" returns products containing both words; if none do, it falls back to products containing either word
+- **Custom ranking**: BM25 relevance, exact-phrase bonus, product rating and popularity combined into one score
+- **Autocomplete** over product names, as you type (debounced on the frontend)
+- **Filters and sorting**: category, price range, minimum rating; sort by relevance, price, rating or popularity
+- **Recommendations**: similar products from the same category, near the same price, ranked by shared keywords and rating
+- **In-memory TTL cache** (2 minutes, max 256 entries) for repeated searches
+- **Safe query handling**: user input is tokenized and quoted, so FTS operators such as `AND`, `OR` or stray punctuation can't break a query
+- Dark, responsive React interface
 
 ## Architecture
 
-The system is split into three layers:
-
-1. **Frontend (Vite + React)** 
-   - Clean, UI fetching data from the API gateway.
-   - Runs on port `5173`.
-2. **API Gateway (Node.js + Express)** 
-   - A thin layer that receives frontend requests and proxies them.
-   - Runs on port `5000`.
-3. **Core Search Logic (Python + FastAPI)**
-   - Holds the in-memory dataset, Trie, and Inverted Index algorithms.
-   - Runs on port `5001`.
-
-## 🛠️ Getting Started
-
-To run the application locally, you will need **three separate terminal windows**:
-
-### 1. Start the Python Search Engine
-This runs the core search logic layer.
-```bash
-cd backend
-python -m pip install -r requirements.txt
-python -m uvicorn services.search_service:app --host 0.0.0.0 --port 5001
+```
+React (Vite) :5173  ->  Express gateway :5000  ->  FastAPI + SQLite FTS5 :5001
 ```
 
-### 2. Start the Express Gateway
-This serves as the API gateway the frontend communicates with.
+| Layer | Role |
+|---|---|
+| **Frontend** (React + Vite) | Search UI, filters, product cards, recommendations |
+| **Gateway** (Node + Express) | Receives frontend requests, forwards them to the Python service with an 8s timeout, returns a clean error if it is down |
+| **Search service** (Python + FastAPI) | Query parsing, FTS5 search, ranking, autocomplete, recommendations, caching |
+
+The database is built from `backend/data/products.json` (85 mock products across 15 categories). If `search.db` is missing, the search service creates it automatically on startup.
+
+## How the ranking works
+
+For every matching product the score is the sum of:
+
+| Component | Contribution |
+|---|---|
+| BM25 relevance (name weighted 10x, keywords 5x, category 2x) | up to 40 |
+| Exact query phrase found in the product name | +30 |
+| Rating (out of 5) | up to 15 |
+| Popularity (out of 100) | up to 10 |
+
+Results are sorted by this score unless another sort is chosen.
+
+## Getting Started
+
+You need Python 3.10+ and Node.js 18+, and **three terminals**.
+
+**1. Search service (Python)**
+```bash
+cd backend
+python -m venv venv
+venv\Scripts\activate            
+pip install -r requirements.txt
+python -m uvicorn services.search_service:app --port 5001
+```
+
+**2. Gateway (Node)**
 ```bash
 cd backend
 npm install
 npm start
 ```
 
-### 3. Start the React Frontend
-This starts the user interface.
+**3. Frontend (React)**
 ```bash
 cd frontend
 npm install
 npm run dev
 ```
 
-Once all three processes are running, open your web browser and navigate to:
-**http://localhost:5173**
+Open **http://localhost:5173**.
 
-## 📂 Project Structure
+To use a different gateway address, create `frontend/.env` with `VITE_API_URL=http://your-host:5000`. To rebuild the database manually, run `python services/setup_db.py` from the `backend` folder.
 
-```text
-D:\Search Engine
-├── backend/
-│   ├── data/
-│   │   └── products.json           # Mock catalog of 85 products
-│   ├── services/
-│   │   └── search_service.py       # Core Python logic (Trie, Inverted Index)
-│   ├── server.js                   # Node/Express API Gateway
-│   └── requirements.txt            # Python dependencies (FastAPI, Uvicorn)
-├── frontend/
-│   ├── public/                     # Static assets (images, icons)
-│   ├── src/
-│   │   ├── components/             # React UI components (SearchBar, Filters, etc.)
-│   │   ├── App.jsx                 # Main React Application
-│   │   └── index.css               # Black and white dark theme CSS
-│   └── package.json
-└── README.md                       # Documentation
+## Tests
+
+```bash
+cd backend
+pytest
 ```
+
+The tests cover AND/OR matching, special characters and FTS operators, filters, sorting, caching and cache eviction, autocomplete and recommendations.
+
+## API
+
+All requests go through the gateway (`http://localhost:5000`):
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/search?q=&category=&minPrice=&maxPrice=&minRating=&sort=` | Ranked search. `sort` is `price_asc`, `price_desc`, `rating` or `popularity` (default: relevance) |
+| `GET /api/autocomplete?q=` | Up to 8 product-name suggestions |
+| `GET /api/recommendations/:id` | Up to 6 similar products |
+| `GET /api/categories` | All categories |
+| `GET /api/health` | Gateway and search-service status |
+
+## Project Structure
+
+```
+├── backend/
+│   ├── data/products.json         # Mock catalog (85 products)
+│   ├── services/
+│   │   ├── search_service.py      # FastAPI search, ranking, autocomplete, recommendations, cache
+│   │   └── setup_db.py            # Builds the SQLite database and FTS5 index
+│   ├── tests/test_search.py
+│   ├── server.js                  # Express gateway
+│   ├── requirements.txt
+│   └── package.json
+├── frontend/
+│   ├── src/components/            # SearchBar, Filters, ProductCard, Recommendations
+│   ├── src/App.jsx
+│   └── package.json
+└── README.md
+```
+
+## Limitations
+
+- The catalog is 85 mock products, not real data.
+- The cache lives in one process; it is not shared across workers or restarts.
+- No authentication, rate limiting or analytics, since this is a demo project.
+- Relevance weights are hand-tuned, not learned from user behaviour.
+
+## Possible Improvements
+
+- Typo tolerance (fuzzy matching or trigram index)
+- Learning-to-rank from click data
+- Redis for a shared cache
+- Docker Compose to start all three services with one command

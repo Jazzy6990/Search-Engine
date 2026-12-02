@@ -4,7 +4,7 @@ import Filters from "./components/Filters";
 import ProductCard from "./components/ProductCard";
 import Recommendations from "./components/Recommendations";
 
-const API = "http://localhost:5000";
+const API = import.meta.env.VITE_API_URL || "http://localhost:5000";
 const DEFAULT_FILTERS = { category: "All", minPrice: "", maxPrice: "", minRating: "" };
 
 const SORT_OPTIONS = [
