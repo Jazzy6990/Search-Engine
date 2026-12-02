@@ -1,30 +1,62 @@
-import sqlite3
+"""
+SearchSphere core search service (FastAPI + SQLite FTS5).
+
+Search is powered by SQLite's FTS5 full-text index (an inverted index) with
+BM25 relevance. On top of that this service adds:
+  * AND-first matching with an OR fallback
+  * a custom ranking score (BM25 + phrase bonus + rating + popularity)
+  * prefix autocomplete over product names
+  * content-based recommendations (category + price + shared keywords)
+  * an in-memory TTL cache
+"""
 import json
-import math
+import sqlite3
+import sys
 import time
+from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-# ─── DATABASE CONNECTION ──────────────────────────────────────────────────────
+# ─── DATABASE ─────────────────────────────────────────────────────────────────
 
-DB_PATH = Path(__file__).parent.parent / "data" / "search.db"
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "search.db"
 
-def get_db():
+
+def ensure_database() -> None:
+    """Build the SQLite database from products.json if it does not exist yet."""
+    if not DB_PATH.exists():
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from setup_db import setup_database
+        setup_database()
+
+
+ensure_database()
+
+
+def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row  # Return rows as dictionaries
+    conn.row_factory = sqlite3.Row
     return conn
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# IN-MEMORY CACHE  (TTL = 2 minutes)
-# ═══════════════════════════════════════════════════════════════════════════════
+
+def row_to_dict(row) -> dict:
+    d = dict(row)
+    if isinstance(d.get("keywords"), str):
+        d["keywords"] = d["keywords"].split()
+    return d
+
+
+# ─── CACHE (TTL + max size) ───────────────────────────────────────────────────
 
 class SimpleCache:
-    def __init__(self, ttl_seconds: float = 120):
-        self._store: dict[str, dict] = {}
+    def __init__(self, ttl_seconds: float = 120, max_entries: int = 256):
+        self._store: "OrderedDict[str, dict]" = OrderedDict()
         self.ttl = ttl_seconds
+        self.max_entries = max_entries
 
     def get(self, key: str):
         entry = self._store.get(key)
@@ -37,14 +69,72 @@ class SimpleCache:
 
     def set(self, key: str, value) -> None:
         self._store[key] = {"value": value, "ts": time.monotonic()}
+        self._store.move_to_end(key)
+        while len(self._store) > self.max_entries:  # evict oldest
+            self._store.popitem(last=False)
 
-cache = SimpleCache(ttl_seconds=120)
+    def clear(self) -> None:
+        self._store.clear()
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# FASTAPI APP
-# ═══════════════════════════════════════════════════════════════════════════════
 
-app = FastAPI(title="SearchSphere SQLite Service", version="1.1.0")
+cache = SimpleCache(ttl_seconds=120, max_entries=256)
+
+# ─── QUERY HELPERS ────────────────────────────────────────────────────────────
+
+SORTS = {
+    "price_asc": (lambda p: p["price"], False),
+    "price_desc": (lambda p: p["price"], True),
+    "rating": (lambda p: p["rating"], True),
+    "popularity": (lambda p: p["popularity"], True),
+}
+
+
+def tokenize(text: str) -> list[str]:
+    """Split on anything that is not a letter/digit. Output is safe to quote in FTS5."""
+    return "".join(c if c.isalnum() else " " for c in text).split()
+
+
+def build_match(tokens: list[str], mode: str) -> str:
+    """
+    Build an FTS5 MATCH expression. Every token is quoted, so words such as
+    AND / OR / NOT / NEAR are treated as plain text instead of FTS operators.
+    Each token is a prefix match ("lap" matches "laptop").
+    """
+    terms = [f'"{t}"*' for t in tokens]
+    return (" OR " if mode == "or" else " ").join(terms)
+
+
+def relevance_score(p: dict, query_lower: str, bm25: Optional[float]) -> float:
+    score = 0.0
+    if bm25 is not None:
+        score += min(max(-bm25 * 4, 0), 40)          # BM25: more negative = better
+    score += (p.get("rating", 0) / 5) * 15            # rating
+    score += (p.get("popularity", 0) / 100) * 10      # popularity
+    if query_lower and query_lower in p["name"].lower():
+        score += 30                                   # exact phrase in name
+    return round(score, 1)
+
+
+def run_search(conn, match: Optional[str], filters: list[str], params: list) -> list[dict]:
+    sql = "SELECT p.*"
+    all_params: list = []
+    where = list(filters)
+    if match:
+        sql += ", bm25(products_fts, 10.0, 2.0, 5.0) AS bm25_score"   # name > keywords > category
+        sql += " FROM products p JOIN products_fts ON products_fts.rowid = p.id"
+        where.insert(0, "products_fts MATCH ?")
+        all_params.append(match)
+    else:
+        sql += " FROM products p"
+    all_params.extend(params)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    return [row_to_dict(r) for r in conn.execute(sql, all_params).fetchall()]
+
+
+# ─── APP ──────────────────────────────────────────────────────────────────────
+
+app = FastAPI(title="SearchSphere Search Service", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -53,218 +143,145 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def row_to_dict(row):
-    d = dict(row)
-    if "keywords" in d and isinstance(d["keywords"], str):
-        d["keywords"] = d["keywords"].split()
-    return d
 
-# ── GET /search ───────────────────────────────────────────────────────────────
 @app.get("/search")
 def search(
-    q:          str            = Query(default=""),
-    category:   Optional[str]  = Query(default=None),
-    min_price:  Optional[float] = Query(default=None, alias="minPrice"),
-    max_price:  Optional[float] = Query(default=None, alias="maxPrice"),
+    q: str = Query(default=""),
+    category: Optional[str] = Query(default=None),
+    min_price: Optional[float] = Query(default=None, alias="minPrice"),
+    max_price: Optional[float] = Query(default=None, alias="maxPrice"),
     min_rating: Optional[float] = Query(default=None, alias="minRating"),
-    sort:       Optional[str]  = Query(default=None),
+    sort: Optional[str] = Query(default=None),
 ):
+    q = (q or "").strip()
+    tokens = tokenize(q)
+
     cache_key = json.dumps(
-        {"q": q, "category": category, "minPrice": min_price,
-         "maxPrice": max_price, "minRating": min_rating, "sort": sort},
+        {"q": " ".join(tokens).lower() if tokens else ("<no-tokens>" if q else ""), "category": (category or "").lower(),
+         "minPrice": min_price, "maxPrice": max_price,
+         "minRating": min_rating, "sort": sort},
         sort_keys=True,
     )
     cached = cache.get(cache_key)
     if cached is not None:
-        return {"success": True, "count": len(cached), "fromCache": True, "results": cached}
+        return {**cached, "fromCache": True}
 
-    conn = get_db()
-    cursor = conn.cursor()
+    # A query made only of punctuation matches nothing.
+    if q and not tokens:
+        payload = {"success": True, "count": 0, "matchMode": "none", "results": []}
+        cache.set(cache_key, payload)
+        return {**payload, "fromCache": False}
 
-    # Base query combining products table and FTS5 table
-    query_str = """
-        SELECT p.*
-    """
-    
-    where_clauses = []
-    params = []
-
-    # 1. Full Text Search
-    if q and q.strip():
-        # FTS5 uses MATCH. We'll use the built-in bm25 ranking.
-        query_str += ", bm25(products_fts) AS bm25_score "
-        query_str += "FROM products p JOIN products_fts fts ON p.id = fts.rowid "
-        
-        # Clean query for FTS5 (remove special characters that might break MATCH)
-        clean_q = "".join(c for c in q if c.isalnum() or c.isspace()).strip()
-        if clean_q:
-            # We construct a query like: MATCH 'gaming* OR laptop*' for partial matching
-            # Or just use the raw query terms for exact/phrase matches
-            fts_query = " OR ".join([f"{word}*" for word in clean_q.split()])
-            where_clauses.append("products_fts MATCH ?")
-            params.append(fts_query)
-    else:
-        query_str += "FROM products p "
-
-    # 2. Hard Filters
+    filters: list[str] = []
+    params: list = []
     if category and category.lower() != "all":
-        where_clauses.append("p.category COLLATE NOCASE = ?")
+        filters.append("p.category COLLATE NOCASE = ?")
         params.append(category)
-        
     if min_price is not None:
-        where_clauses.append("p.price >= ?")
+        filters.append("p.price >= ?")
         params.append(min_price)
-        
     if max_price is not None:
-        where_clauses.append("p.price <= ?")
+        filters.append("p.price <= ?")
         params.append(max_price)
-        
     if min_rating is not None:
-        where_clauses.append("p.rating >= ?")
+        filters.append("p.rating >= ?")
         params.append(min_rating)
 
-    # Combine WHERE
-    if where_clauses:
-        query_str += " WHERE " + " AND ".join(where_clauses)
+    with closing(get_db()) as conn:
+        if tokens:
+            match_mode = "and"
+            candidates = run_search(conn, build_match(tokens, "and"), filters, params)
+            if not candidates and len(tokens) > 1:       # fall back to OR
+                match_mode = "or"
+                candidates = run_search(conn, build_match(tokens, "or"), filters, params)
+        else:
+            match_mode = "browse"
+            candidates = run_search(conn, None, filters, params)
 
-    # Execute
-    cursor.execute(query_str, params)
-    rows = cursor.fetchall()
-    
-    candidates = [row_to_dict(row) for row in rows]
-    
-    # 3. Custom Ranking + Sorting
+    q_lower = q.lower()
     for p in candidates:
-        score = 0.0
-        
-        # If we have a bm25 score, use it as a base (it's usually negative or low, lower is better in raw bm25)
-        # But we'll invert/normalize it and combine it with rating and popularity to mimic our old logic
-        bm25 = p.get("bm25_score", 0)
-        # In FTS5, bm25() returns lower values for better matches. 
-        if "bm25_score" in p:
-            # Simple conversion: 
-            score += max(0, 30 - (bm25 * 5)) 
+        p["_score"] = relevance_score(p, q_lower, p.pop("bm25_score", None))
 
-        # Add Rating and Popularity modifiers
-        score += (p.get("rating", 0) / 5) * 20
-        score += (p.get("popularity", 0) / 100) * 10
-        
-        # Exact Phrase Match Bonus
-        if q and q.strip().lower() in p["name"].lower():
-            score += 40
-            
-        p["_score"] = round(score, 1)
-        
-        # Clean up the row
-        if "bm25_score" in p:
-            del p["bm25_score"]
-
-    # Sort
-    if sort == "price_asc":
-        candidates.sort(key=lambda p: p.get("price", 0))
-    elif sort == "price_desc":
-        candidates.sort(key=lambda p: p.get("price", 0), reverse=True)
-    elif sort == "rating":
-        candidates.sort(key=lambda p: p.get("rating", 0), reverse=True)
-    elif sort == "popularity":
-        candidates.sort(key=lambda p: p.get("popularity", 0), reverse=True)
+    if sort in SORTS:
+        key, reverse = SORTS[sort]
+        candidates.sort(key=key, reverse=reverse)
     else:
-        # Default: Relevance
-        candidates.sort(key=lambda p: p.get("_score", 0), reverse=True)
+        candidates.sort(key=lambda p: p["_score"], reverse=True)
 
-    conn.close()
+    payload = {"success": True, "count": len(candidates),
+               "matchMode": match_mode, "results": candidates}
+    cache.set(cache_key, payload)
+    return {**payload, "fromCache": False}
 
-    cache.set(cache_key, candidates)
-    return {"success": True, "count": len(candidates), "fromCache": False, "results": candidates}
 
-# ── GET /autocomplete ─────────────────────────────────────────────────────────
 @app.get("/autocomplete")
 def autocomplete(q: str = Query(default="")):
-    if not q.strip():
-        return {"success": True, "suggestions": []}
-        
-    clean_q = "".join(c for c in q if c.isalnum() or c.isspace()).strip()
-    if not clean_q:
+    tokens = tokenize(q)
+    if not tokens:
         return {"success": True, "suggestions": []}
 
-    conn = get_db()
-    cursor = conn.cursor()
-    
-    # Use FTS5 prefix matching
-    # E.g., MATCH 'wire*' against the name column
-    fts_query = f"^{clean_q}*" 
-    
-    cursor.execute("""
-        SELECT p.name 
-        FROM products p 
-        JOIN products_fts fts ON p.id = fts.rowid
-        WHERE products_fts MATCH ?
-        LIMIT 8
-    """, (fts_query,))
-    
-    rows = cursor.fetchall()
-    suggestions = [row["name"] for row in rows]
-    conn.close()
-    
-    return {"success": True, "suggestions": suggestions}
+    # Complete words + prefix on the last word, restricted to the product name column.
+    terms = [f'"{t}"' for t in tokens[:-1]] + [f'"{tokens[-1]}"*']
+    match = "name : (" + " ".join(terms) + ")"
 
-# ── GET /recommendations/{id} ─────────────────────────────────────────────────
+    with closing(get_db()) as conn:
+        rows = conn.execute(
+            """
+            SELECT p.name FROM products p
+            JOIN products_fts ON products_fts.rowid = p.id
+            WHERE products_fts MATCH ?
+            ORDER BY p.popularity DESC
+            LIMIT 20
+            """,
+            (match,),
+        ).fetchall()
+
+    names = [r["name"] for r in rows]
+    prefix = q.strip().lower()
+    names.sort(key=lambda n: not n.lower().startswith(prefix))   # names starting with the query first
+    return {"success": True, "suggestions": names[:8]}
+
+
 @app.get("/recommendations/{product_id}")
 def recommendations(product_id: int):
-    conn = get_db()
-    cursor = conn.cursor()
-    
-    # Get base product
-    cursor.execute("SELECT * FROM products WHERE id = ?", (product_id,))
-    base_row = cursor.fetchone()
-    
-    if not base_row:
-        conn.close()
-        return {"success": False, "recommendations": []}
-        
-    base_product = row_to_dict(base_row)
-    
-    # Find similar products based on category and price proximity
-    min_p = base_product["price"] * 0.5
-    max_p = base_product["price"] * 1.5
-    cat = base_product["category"]
-    
-    cursor.execute("""
-        SELECT * FROM products 
-        WHERE id != ? AND category = ? AND price BETWEEN ? AND ?
-        LIMIT 6
-    """, (product_id, cat, min_p, max_p))
-    
-    rows = cursor.fetchall()
-    recs = [row_to_dict(row) for row in rows]
-    conn.close()
+    with closing(get_db()) as conn:
+        base_row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
+        if not base_row:
+            return {"success": False, "recommendations": []}
+        base = row_to_dict(base_row)
 
-    return {"success": True, "recommendations": recs}
+        def fetch(low: float, high: float) -> list[dict]:
+            rows = conn.execute(
+                "SELECT * FROM products WHERE id != ? AND category = ? AND price BETWEEN ? AND ?",
+                (product_id, base["category"], low, high),
+            ).fetchall()
+            return [row_to_dict(r) for r in rows]
 
-# ── GET /categories ───────────────────────────────────────────────────────────
+        candidates = fetch(base["price"] * 0.5, base["price"] * 1.5)
+        if len(candidates) < 3:                              # widen if too few similar-priced items
+            candidates = fetch(0, float("inf"))
+
+    base_kw = set(base["keywords"])
+    for c in candidates:
+        c["_shared_keywords"] = len(base_kw & set(c["keywords"]))
+    candidates.sort(key=lambda c: (c["_shared_keywords"], c["rating"], c["popularity"]), reverse=True)
+    return {"success": True, "recommendations": candidates[:6]}
+
+
 @app.get("/categories")
 def categories():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT DISTINCT category FROM products ORDER BY category")
-    rows = cursor.fetchall()
-    cats = [row["category"] for row in rows if row["category"]]
-    conn.close()
-    
-    return {"success": True, "categories": cats}
+    with closing(get_db()) as conn:
+        rows = conn.execute("SELECT DISTINCT category FROM products ORDER BY category").fetchall()
+    return {"success": True, "categories": [r["category"] for r in rows if r["category"]]}
 
-# ── GET /health ───────────────────────────────────────────────────────────────
+
 @app.get("/health")
 def health():
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as c FROM products")
-    count = cursor.fetchone()["c"]
-    conn.close()
-    
+    with closing(get_db()) as conn:
+        count = conn.execute("SELECT COUNT(*) AS c FROM products").fetchone()["c"]
     return {"status": "ok", "products": count, "engine": "sqlite-fts5"}
 
-# ─── Entry point ──────────────────────────────────────────────────────────────
+
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=5001, reload=False)

@@ -13,7 +13,7 @@ app.use(express.json());
 async function pyFetch(path) {
   // Node 18+ ships with native fetch; fall back to dynamic import for older versions
   const fetcher = typeof fetch !== "undefined" ? fetch : (await import("node-fetch")).default;
-  const res  = await fetcher(`${PYTHON}${path}`);
+  const res  = await fetcher(`${PYTHON}${path}`, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`Python service error: ${res.status}`);
   return res.json();
 }
